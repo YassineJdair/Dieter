@@ -1,0 +1,14 @@
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "22"
+  VITE_SUPABASE_URL = "https://htvshbltejojywudgrgw.supabase.co"
+  VITE_SUPABASE_KEY = "sb_publishable_LRYq8xMmGtrpBzG5bHXGYw_ZE8Kfkwo"
+  VITE_VAPID_PUBLIC = "BJJkGcS_oMdhFE-VRhoN_dHCKXMh4djIkauHLs7hrJz0_UQCazKlfHGJx1MvQZahDh-n5e0TTPY83gIwOFhhYnI"
+
+[[headers]]
+  for = "/sw.js"
+  [headers.values]
+    Cache-Control = "no-cache"
