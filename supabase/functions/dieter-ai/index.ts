@@ -1,6 +1,6 @@
 // Dieter "Ask Claude": turns a description or a food photo into diary items.
 // Requires a signed-in household member (JWT verified by the platform + profile check).
-// Secret: ANTHROPIC_API_KEY (set in Supabase → Edge Functions → Secrets).
+// Key: ANTHROPIC_API_KEY edge secret, or row 'anthropic_api_key' in public.dieter_secrets (server-only).
 import { createClient } from "npm:@supabase/supabase-js@2.49.1";
 
 const CORS = {
@@ -39,7 +39,12 @@ const TOOL = {
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: CORS });
   try {
-    const key = Deno.env.get("ANTHROPIC_API_KEY");
+    let key = Deno.env.get("ANTHROPIC_API_KEY");
+    if (!key) {
+      const admin = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, { auth: { persistSession: false } });
+      const { data } = await admin.from("dieter_secrets").select("value").eq("key", "anthropic_api_key").maybeSingle();
+      key = data?.value;
+    }
     if (!key) return json({ error: "Claude isn't connected yet: the API key hasn't been added." }, 503);
 
     const auth = req.headers.get("Authorization") ?? "";
@@ -82,7 +87,12 @@ Deno.serve(async (req) => {
     const out = await r.json();
     if (!r.ok) {
       console.error("anthropic", r.status, JSON.stringify(out).slice(0, 500));
-      return json({ error: r.status === 429 ? "Claude is busy, try again in a minute" : "Claude couldn't process that" }, 502);
+      const msg = String(out?.error?.message ?? "");
+      return json({
+        error: /credit balance/i.test(msg) ? "Claude is out of credit: top up at console.anthropic.com → Plans & Billing"
+          : r.status === 401 ? "Claude's API key isn't valid"
+          : r.status === 429 ? "Claude is busy, try again in a minute" : "Claude couldn't process that",
+      }, 502);
     }
     const tool = (out.content ?? []).find((c: { type: string }) => c.type === "tool_use");
     const res = tool?.input ?? { items: [] };
