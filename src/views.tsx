@@ -3,8 +3,9 @@ import {
   supabase, VAPID, errMsg, ymd, parseDay, today,
   type Profile, type Entry, type Weight, type Activity, type ShopItem, type Med, type Dose,
 } from "./supabase";
-import { MEALS, PLAN, SNACKS, SHOPPING_SEED, SHOP_CATS, type Meal } from "./data";
+import { MEALS, PLAN, SNACKS, SHOPPING_SEED, SHOP_CATS, DINNERS, type Meal } from "./data";
 import { TargetsForm } from "./App";
+import { THEMES, loadAppearance, applyAppearance, type Appearance } from "./theme";
 
 export type Ctx = {
   uid: string;
@@ -119,6 +120,9 @@ export function TodayView(ctx: Ctx) {
           );
         })}
       </section>
+      <DinnerIdeas left={kT - kcal} protLeft={pT - prot} hasDinner={entries.some((e) => e.meal === "dinner")}
+        onLog={(d, mult) => add("dinner", d.name + (mult !== 1 ? ` (${mult}×)` : ""), Math.round(d.kcal * mult), Math.round(d.protein * mult))}
+        householdId={person.household_id} />
       <section className="card">
         <h2>Healthy snacks</h2>
         <p className="mut small">One tap adds it to {mine ? "your" : `${person.display_name}'s`} snacks for {fmtDay(day).toLowerCase()}.</p>
@@ -133,6 +137,49 @@ export function TodayView(ctx: Ctx) {
         </div>
       </section>
     </>
+  );
+}
+
+function DinnerIdeas({ left, protLeft, hasDinner, onLog, householdId }: {
+  left: number; protLeft: number; hasDinner: boolean; householdId: string | null;
+  onLog: (d: (typeof DINNERS)[number], mult: number) => Promise<void>;
+}) {
+  const [msg, setMsg] = useState("");
+  const [more, setMore] = useState(false);
+  // portion that fits what's left (never below half), then rank by protein and fit
+  const ideas = DINNERS.map((d) => {
+    const mult = left >= d.kcal || left <= 0 ? 1 : Math.max(0.5, Math.floor((left / d.kcal) * 4) / 4);
+    const k = Math.round(d.kcal * mult), p = Math.round(d.protein * mult);
+    const score = (left > 0 ? -Math.abs(left - k) / 100 : 0) + Math.min(p, Math.max(protLeft, 0)) / 10 + (mult === 1 ? 1 : 0);
+    return { d, mult, k, p, score };
+  }).sort((a, b) => b.score - a.score);
+  const shown = more ? ideas : ideas.slice(0, 3);
+  async function toList(d: (typeof DINNERS)[number]) {
+    const { error } = await supabase.from("dieter_shopping").insert(d.shop.map((x) => ({ ...x, household_id: householdId })));
+    setMsg(error ? errMsg(error) : `Added ${d.shop.length} items for ${d.name.split(",")[0].toLowerCase()} to the shopping list`);
+  }
+  return (
+    <section className="card">
+      <h2>Dinner ideas</h2>
+      <p className="mut small">
+        {left > 0 ? `You have ${left} kcal and ${Math.max(protLeft, 0)} g protein left today.` : "You're at your calorie target, so these are the lightest options."}
+        {hasDinner ? " Dinner's already logged; these are for tomorrow too." : ""}
+      </p>
+      <ul className="ideas">
+        {shown.map(({ d, mult, k, p }) => (
+          <li key={d.name}>
+            <div className="ih"><b>{d.name}</b><span className="mut small">{k} kcal · {p} g · {d.mins} min{mult !== 1 ? ` · ${mult}× portion` : ""}</span></div>
+            <details><summary>How to make it</summary><p className="small">{d.steps}</p></details>
+            <div className="row wrap">
+              <button className="pri" onClick={() => onLog(d, mult)}>Log as dinner</button>
+              <button onClick={() => toList(d)}>Add to shopping list</button>
+            </div>
+          </li>
+        ))}
+      </ul>
+      <button className="link" onClick={() => setMore(!more)}>{more ? "Show fewer" : `Show all ${DINNERS.length} ideas`}</button>
+      {msg && <p className="note">{msg}</p>}
+    </section>
   );
 }
 
@@ -446,9 +493,9 @@ export function ShopView(ctx: Ctx) {
           <button onClick={newWeek} disabled={!items.some((i) => i.checked)}>Untick all (new week)</button>
           <button onClick={clearDone} disabled={!items.some((i) => i.checked)}>Delete ticked</button>
         </div>
-        <form className="row" onSubmit={add}>
+        <form className="shopadd" onSubmit={add}>
           <input value={nm} maxLength={80} onChange={(e) => setNm(e.target.value)} placeholder="Add an item" aria-label="Item" />
-          <select value={cat} onChange={(e) => setCat(e.target.value)} aria-label="Aisle" className="narrow">{SHOP_CATS.map((c) => <option key={c}>{c}</option>)}</select>
+          <select value={cat} onChange={(e) => setCat(e.target.value)} aria-label="Aisle">{SHOP_CATS.map((c) => <option key={c}>{c}</option>)}</select>
           <button className="pri">Add</button>
         </form>
         {err && <p className="note err">{err}</p>}
@@ -668,6 +715,7 @@ export function SettingsView(ctx: Ctx) {
 
   return (
     <>
+      <AppearanceCard />
       <section className="card stack">
         <h2>Notifications</h2>
         {push === "on" && <><p className="ok">On for this device.</p><button onClick={disablePush}>Turn off on this device</button></>}
@@ -679,7 +727,7 @@ export function SettingsView(ctx: Ctx) {
       <section className="card stack">
         <h2>Daily weigh-in window</h2>
         <p className="mut small">Weights can only be saved for today, inside this window. Changes show in the activity feed.</p>
-        <form className="row" onSubmit={saveWindow}>
+        <form className="winrow" onSubmit={saveWindow}>
           <label>From<input type="time" value={win.s} onChange={(e) => setWin({ ...win, s: e.target.value })} /></label>
           <label>To<input type="time" value={win.e} onChange={(e) => setWin({ ...win, e: e.target.value })} /></label>
           <button className="pri">Save</button>
@@ -698,5 +746,42 @@ export function SettingsView(ctx: Ctx) {
         <button onClick={() => supabase.auth.signOut()}>Sign out</button>
       </section>
     </>
+  );
+}
+
+function AppearanceCard() {
+  const [a, setA] = useState<Appearance>(loadAppearance());
+  const set = (p: Partial<Appearance>) => { const n = { ...a, ...p }; setA(n); applyAppearance(n); };
+  return (
+    <section className="card stack">
+      <h2>Appearance</h2>
+      <div>
+        <div className="lbl">Mode</div>
+        <div className="seg">
+          {(["system", "light", "dark"] as const).map((m) => (
+            <button key={m} aria-pressed={a.mode === m} onClick={() => set({ mode: m })}>{m === "system" ? "Match phone" : m[0].toUpperCase() + m.slice(1)}</button>
+          ))}
+        </div>
+      </div>
+      <div>
+        <div className="lbl">Colour theme</div>
+        <div className="swatches">
+          {THEMES.map((t) => (
+            <button key={t.id} className="sw" aria-pressed={a.theme === t.id} onClick={() => set({ theme: t.id })}>
+              <span className="dotc" style={{ background: t.swatch }} aria-hidden="true" />{t.name}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div>
+        <div className="lbl">Text size</div>
+        <div className="seg">
+          {(["standard", "large"] as const).map((z) => (
+            <button key={z} aria-pressed={a.size === z} onClick={() => set({ size: z })}>{z === "standard" ? "Standard" : "Large"}</button>
+          ))}
+        </div>
+      </div>
+      <p className="mut small">Saved on this device, so you and Hiba can each pick your own.</p>
+    </section>
   );
 }
