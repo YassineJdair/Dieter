@@ -3,7 +3,7 @@ import {
   supabase, VAPID, errMsg, ymd, parseDay, today,
   type Profile, type Entry, type Weight, type Activity, type ShopItem, type Med, type Dose,
 } from "./supabase";
-import { MEALS, PLAN, SNACKS, SHOPPING_SEED, SHOP_CATS, DINNERS, type Meal } from "./data";
+import { MEALS, PLAN, SNACKS, SHOPPING_SEED, SHOP_CATS, DINNERS, LUNCHES, BREAKFASTS, type Meal, type Idea } from "./data";
 import { TargetsForm } from "./App";
 import { THEMES, loadAppearance, applyAppearance, type Appearance } from "./theme";
 
@@ -78,9 +78,17 @@ export function TodayView(ctx: Ctx) {
     });
     if (error) setErr(errMsg(error)); else load();
   }
-  async function del(id: string) {
-    const { error } = await supabase.from("dieter_entries").delete().eq("id", id);
-    if (error) setErr(errMsg(error)); else load();
+  const [undo, setUndo] = useState<Entry | null>(null);
+  const [allSnacks, setAllSnacks] = useState(false);
+  useEffect(() => { if (!undo) return; const t = setTimeout(() => setUndo(null), 7000); return () => clearTimeout(t); }, [undo]);
+  async function del(e: Entry) {
+    const { error } = await supabase.from("dieter_entries").delete().eq("id", e.id);
+    if (error) setErr(errMsg(error)); else { setUndo(e); load(); }
+  }
+  async function restore() {
+    if (!undo) return;
+    const e = undo; setUndo(null);
+    await add(e.meal as Meal, e.name, e.kcal, e.protein);
   }
   const mine = viewing === uid;
 
@@ -98,7 +106,6 @@ export function TodayView(ctx: Ctx) {
         <Meter label="Protein" val={prot} target={pT} unit="g" left={prot >= pT ? "Protein target hit" : `${pT - prot} g to go`} />
       </section>
       <AskClaude onAdd={add} who={mine ? null : person.display_name} />
-      <AddFood onAdd={add} who={mine ? null : person.display_name} />
       {err && <p className="note err">{err}</p>}
       <section className="meals">
         {MEALS.map(([m, l]) => {
@@ -111,7 +118,7 @@ export function TodayView(ctx: Ctx) {
                   {E.map((e) => (
                     <li key={e.id}>
                       <div><div>{e.name}</div><div className="mut small">{e.kcal} kcal · {e.protein} g · {time(e.created_at)}{e.created_by !== e.user_id ? ` · added by ${name(e.created_by)}` : ""}</div></div>
-                      <button className="x" onClick={() => del(e.id)} aria-label={`Remove ${e.name}`}>×</button>
+                      <button className="x" onClick={() => del(e)} aria-label={`Remove ${e.name}`}>×</button>
                     </li>
                   ))}
                 </ul>
@@ -120,14 +127,16 @@ export function TodayView(ctx: Ctx) {
           );
         })}
       </section>
-      <DinnerIdeas left={kT - kcal} protLeft={pT - prot} hasDinner={entries.some((e) => e.meal === "dinner")}
-        onLog={(d, mult) => add("dinner", d.name + (mult !== 1 ? ` (${mult}×)` : ""), Math.round(d.kcal * mult), Math.round(d.protein * mult))}
+      {undo && <div className="toast" role="status">Removed {undo.name}<button onClick={restore}>Undo</button></div>}
+      <AddFood onAdd={add} who={mine ? null : person.display_name} />
+      <MealIdeas left={kT - kcal} protLeft={pT - prot} logged={entries.map((e) => e.meal)}
+        onLog={(meal, d, mult) => add(meal, d.name + (mult !== 1 ? ` (${mult}×)` : ""), Math.round(d.kcal * mult), Math.round(d.protein * mult))}
         householdId={person.household_id} />
       <section className="card">
         <h2>Healthy snacks</h2>
         <p className="mut small">One tap adds it to {mine ? "your" : `${person.display_name}'s`} snacks for {fmtDay(day).toLowerCase()}.</p>
         <div className="snacks">
-          {SNACKS.map((s) => (
+          {(allSnacks ? SNACKS : SNACKS.slice(0, 4)).map((s) => (
             <button key={s.name} className="snack" onClick={() => add("snacks", s.name, s.kcal, s.protein)}>
               <span className="sn">{s.name}</span>
               <span className="mut small">{s.kcal} kcal · {s.protein} g · {s.note}</span>
@@ -135,49 +144,76 @@ export function TodayView(ctx: Ctx) {
             </button>
           ))}
         </div>
+        <button className="link" onClick={() => setAllSnacks(!allSnacks)}>{allSnacks ? "Show fewer" : `Show all ${SNACKS.length} snacks`}</button>
       </section>
     </>
   );
 }
 
-function DinnerIdeas({ left, protLeft, hasDinner, onLog, householdId }: {
-  left: number; protLeft: number; hasDinner: boolean; householdId: string | null;
-  onLog: (d: (typeof DINNERS)[number], mult: number) => Promise<void>;
+const IDEAS: Record<"breakfast" | "lunch" | "dinner", Idea[]> = { breakfast: BREAKFASTS, lunch: LUNCHES, dinner: DINNERS };
+// rough share of the day's calories each meal should take, used to size suggestions
+const SHARE = { breakfast: 0.25, lunch: 0.35, dinner: 0.4 };
+
+function MealIdeas({ left, protLeft, logged, onLog, householdId }: {
+  left: number; protLeft: number; logged: string[]; householdId: string | null;
+  onLog: (meal: Meal, d: Idea, mult: number) => Promise<void>;
 }) {
+  const h = new Date().getHours();
+  const order = ["breakfast", "lunch", "dinner"] as const;
+  const byTime = h < 11 ? 0 : h < 16 ? 1 : 2;
+  // start on the next meal that hasn't been logged yet (from the current time onward)
+  const firstOpen = order.slice(byTime).find((m) => !logged.includes(m)) ?? order[byTime];
+  const [meal, setMeal] = useState<"breakfast" | "lunch" | "dinner">(firstOpen);
   const [msg, setMsg] = useState("");
   const [more, setMore] = useState(false);
-  // portion that fits what's left (never below half), then rank by protein and fit
-  const ideas = DINNERS.map((d) => {
-    const mult = left >= d.kcal || left <= 0 ? 1 : Math.max(0.5, Math.floor((left / d.kcal) * 4) / 4);
+  const [busy, setBusy] = useState("");
+  // calories to aim for at this meal: what's left, minus room for meals still to come
+  const later = (["breakfast", "lunch", "dinner"] as const).filter((m) => SHARE[m] && m !== meal && !logged.includes(m)
+    && ["breakfast", "lunch", "dinner"].indexOf(m) > ["breakfast", "lunch", "dinner"].indexOf(meal));
+  const reserve = later.reduce((a, m) => a + SHARE[m], 0);
+  const budget = left <= 0 ? 0 : Math.round(left * (SHARE[meal] / (SHARE[meal] + reserve)));
+  const ideas = IDEAS[meal].map((d) => {
+    const mult = budget <= 0 || budget >= d.kcal ? 1 : Math.max(0.5, Math.floor((budget / d.kcal) * 4) / 4);
     const k = Math.round(d.kcal * mult), p = Math.round(d.protein * mult);
-    const score = (left > 0 ? -Math.abs(left - k) / 100 : 0) + Math.min(p, Math.max(protLeft, 0)) / 10 + (mult === 1 ? 1 : 0);
+    const score = budget <= 0 ? -k : -Math.abs(budget - k) / 80 + p / 8 + (mult === 1 ? 1 : 0);
     return { d, mult, k, p, score };
   }).sort((a, b) => b.score - a.score);
   const shown = more ? ideas : ideas.slice(0, 3);
-  async function toList(d: (typeof DINNERS)[number]) {
+  async function toList(d: Idea) {
+    setBusy(d.name);
     const { error } = await supabase.from("dieter_shopping").insert(d.shop.map((x) => ({ ...x, household_id: householdId })));
-    setMsg(error ? errMsg(error) : `Added ${d.shop.length} items for ${d.name.split(",")[0].toLowerCase()} to the shopping list`);
+    setBusy("");
+    setMsg(error ? errMsg(error) : `Added ${d.shop.length} items to the shopping list`);
+  }
+  async function log(d: Idea, mult: number) {
+    setBusy(d.name); await onLog(meal, d, mult); setBusy("");
+    setMsg(`Logged ${d.name.toLowerCase()} as ${meal}`);
   }
   return (
     <section className="card">
-      <h2>Dinner ideas</h2>
+      <h2>Meal ideas</h2>
+      <div className="seg">
+        {(["breakfast", "lunch", "dinner"] as const).map((m) => (
+          <button key={m} aria-pressed={meal === m} onClick={() => { setMeal(m); setMore(false); setMsg(""); }}>{m[0].toUpperCase() + m.slice(1)}</button>
+        ))}
+      </div>
       <p className="mut small">
-        {left > 0 ? `You have ${left} kcal and ${Math.max(protLeft, 0)} g protein left today.` : "You're at your calorie target, so these are the lightest options."}
-        {hasDinner ? " Dinner's already logged; these are for tomorrow too." : ""}
+        {left > 0 ? `About ${budget} kcal fits ${meal} today (${left} kcal and ${Math.max(protLeft, 0)} g protein left overall).` : "You're at your calorie target, so these are the lightest options."}
+        {logged.includes(meal) ? ` ${meal[0].toUpperCase() + meal.slice(1)} is already logged.` : ""}
       </p>
       <ul className="ideas">
         {shown.map(({ d, mult, k, p }) => (
           <li key={d.name}>
-            <div className="ih"><b>{d.name}</b><span className="mut small">{k} kcal · {p} g · {d.mins} min{mult !== 1 ? ` · ${mult}× portion` : ""}</span></div>
+            <div className="ih"><b>{d.name}</b><span className="mut small">{k} kcal · {p} g protein · {d.mins} min{mult !== 1 ? ` · ${mult}× portion` : ""}</span></div>
             <details><summary>How to make it</summary><p className="small">{d.steps}</p></details>
-            <div className="row wrap">
-              <button className="pri" onClick={() => onLog(d, mult)}>Log as dinner</button>
-              <button onClick={() => toList(d)}>Add to shopping list</button>
+            <div className="btn2">
+              <button className="pri" disabled={busy === d.name} onClick={() => log(d, mult)}>Log as {meal}</button>
+              <button disabled={busy === d.name} onClick={() => toList(d)}>Add to list</button>
             </div>
           </li>
         ))}
       </ul>
-      <button className="link" onClick={() => setMore(!more)}>{more ? "Show fewer" : `Show all ${DINNERS.length} ideas`}</button>
+      {ideas.length > 3 && <button className="link" onClick={() => setMore(!more)}>{more ? "Show fewer" : `Show all ${ideas.length} ${meal} ideas`}</button>}
       {msg && <p className="note">{msg}</p>}
     </section>
   );
@@ -313,8 +349,9 @@ function AddFood({ onAdd, who }: { onAdd: (m: Meal, n: string, k: number, p: num
     setNm(""); setK(""); setP(""); setPreset(""); setPortion(1);
   }
   return (
-    <form className="card add" onSubmit={submit}>
-      <h2>Add food{who ? ` to ${who}'s diary` : ""}</h2>
+    <details className="card add">
+      <summary className="h2s">Add food manually{who ? ` to ${who}'s diary` : ""}</summary>
+      <form onSubmit={submit}>
       <div className="grid-add">
         <label>Meal<select value={meal} onChange={(e) => setMeal(e.target.value as Meal)}>{MEALS.map(([m, l]) => <option key={m} value={m}>{l}</option>)}</select></label>
         <label className="wide">From the meal plan
@@ -337,7 +374,8 @@ function AddFood({ onAdd, who }: { onAdd: (m: Meal, n: string, k: number, p: num
         <label>Protein (g)<input type="number" inputMode="numeric" min={0} max={400} value={p} onChange={(e) => setP(e.target.value)} /></label>
       </div>
       <button className="pri" disabled={!nm.trim()}>Add</button>
-    </form>
+      </form>
+    </details>
   );
 }
 
@@ -387,20 +425,23 @@ export function ProgressView(ctx: Ctx) {
       <PersonSwitch {...ctx} />
       <section className="card">
         <h2>{person.display_name}'s weigh-in</h2>
-        <p className={"window " + (open ? "open" : "shut")}>
-          {open ? `Window open until ${we0}` : `Window: ${ws0} to ${we0}`}{todays ? ` · logged ${Number(todays.kg).toFixed(1)} kg today` : ""}
+        <p className={"window " + (todays || open ? "open" : "shut")}>
+          {todays ? `Logged ${Number(todays.kg).toFixed(1)} kg today` : open ? `Window open until ${we0}` : `Window ${ws0}–${we0} · closed`}
         </p>
-        <form className="row" onSubmit={save}>
-          <input type="number" step="0.1" inputMode="decimal" placeholder={open ? "Today's weight (kg)" : "Opens at " + ws0} value={v} onChange={(e) => setV(e.target.value)} disabled={!open} aria-label="Weight in kg" />
-          <button className="pri" disabled={!open || !v}>{todays ? "Update" : "Save"}</button>
-        </form>
+        {todays && <p className="mut small">Window {ws0}–{we0}{open ? ". You can still update it until " + we0 + "." : "."}</p>}
+        {(open || !todays) && (
+          <form className="row" onSubmit={save}>
+            <input type="number" step="0.1" inputMode="decimal" placeholder={open ? "Today's weight (kg)" : "Opens at " + ws0} value={v} onChange={(e) => setV(e.target.value)} disabled={!open} aria-label="Weight in kg" />
+            <button className="pri" disabled={!open || !v}>{todays ? "Update" : "Save"}</button>
+          </form>
+        )}
         {msg && <p className="note err">{msg}</p>}
         <p className="mut small">Weigh in after the toilet, before eating or drinking. You'll get a notification when the window opens, and another 30 minutes before it closes.</p>
       </section>
       <section className="stats">
         <Stat l="Latest" v={last ? Number(last.kg).toFixed(1) + " kg" : "—"} />
         <Stat l="7-day average" v={avg != null ? avg.toFixed(1) + " kg" : "—"} />
-        <Stat l="Lost so far" v={start ? (lost >= 0 ? "" : "+") + Math.abs(lost).toFixed(1) + " kg" : "—"} />
+        <Stat l="Change since start" v={start && avg != null ? (lost > 0.04 ? "−" : lost < -0.04 ? "+" : "") + Math.abs(lost).toFixed(1) + " kg" : "—"} />
         <Stat l={`To goal${goal ? ` (${goal} kg)` : ""}`} v={goal ? `${Math.max(0, cur - goal).toFixed(1)} kg · ${Math.round(pct)}%` : "Set a goal"} />
       </section>
       <section className="card"><WeightChart ws={ws} goal={goal} /></section>
@@ -450,6 +491,8 @@ function WeightChart({ ws, goal }: { ws: Weight[]; goal: number }) {
           {goal > 0 && <><line x1={pad.l} x2={w - pad.r} y1={body.Y(goal)} y2={body.Y(goal)} className="goal" /><text x={w - pad.r} y={body.Y(goal) - 6} textAnchor="end" className="goalt">Goal {goal} kg</text></>}
           <polyline className="line" points={ws.map((x) => `${body.X(x.day)},${body.Y(Number(x.kg))}`).join(" ")} />
           {ws.map((x) => <circle key={x.id} cx={body.X(x.day)} cy={body.Y(Number(x.kg))} r={4} className="dot"><title>{`${x.day}: ${x.kg} kg`}</title></circle>)}
+          <text x={pad.l} y={h - 6} className="tick">{parseDay(ws[0].day).toLocaleDateString("en-IE", { day: "numeric", month: "short" })}</text>
+          <text x={w - pad.r} y={h - 6} textAnchor="end" className="tick">{parseDay(ws[ws.length - 1].day).toLocaleDateString("en-IE", { day: "numeric", month: "short" })}</text>
         </svg>
       )}
     </div>
@@ -489,9 +532,9 @@ export function ShopView(ctx: Ctx) {
         <h2>Weekly shopping list</h2>
         <p className="mut small">{items.length ? `${left} of ${items.length} left to buy. Shared live between you both.` : "Empty. Load the meal plan list to get started."}</p>
         <div className="row wrap">
-          <button onClick={seed}>Load meal plan list</button>
-          <button onClick={newWeek} disabled={!items.some((i) => i.checked)}>Untick all (new week)</button>
-          <button onClick={clearDone} disabled={!items.some((i) => i.checked)}>Delete ticked</button>
+          <button className="chip" onClick={seed}>+ Meal plan list</button>
+          <button className="chip" onClick={newWeek} disabled={!items.some((i) => i.checked)}>Untick all</button>
+          <button className="chip" onClick={clearDone} disabled={!items.some((i) => i.checked)}>Clear ticked</button>
         </div>
         <form className="shopadd" onSubmit={add}>
           <input value={nm} maxLength={80} onChange={(e) => setNm(e.target.value)} placeholder="Add an item" aria-label="Item" />
@@ -506,8 +549,9 @@ export function ShopView(ctx: Ctx) {
           <ul className="checks">
             {items.filter((i) => i.category === c).map((i) => (
               <li key={i.id} className={i.checked ? "done" : ""}>
-                <label><input type="checkbox" checked={i.checked} onChange={() => toggle(i)} /><span>{i.name}</span></label>
-                {i.checked && i.checked_by && <span className="mut small">{name(i.checked_by)}</span>}
+                <label><input type="checkbox" checked={i.checked} onChange={() => toggle(i)} />
+                  <span className="it"><span className="nm">{i.name}</span>{i.checked && i.checked_by && <span className="mut small">ticked by {name(i.checked_by)}</span>}</span>
+                </label>
                 <button className="x" onClick={() => remove(i.id)} aria-label={`Delete ${i.name}`}>×</button>
               </li>
             ))}
@@ -525,6 +569,7 @@ export function MedsView(ctx: Ctx) {
   const [doses, setDoses] = useState<Dose[]>([]);
   const [f, setF] = useState({ name: "", dose: "", at: "07:30" });
   const [err, setErr] = useState("");
+  const [confirmDel, setConfirmDel] = useState("");
   const load = useCallback(async () => {
     const [{ data: m }, { data: d }] = await Promise.all([
       supabase.from("dieter_meds").select("*").order("at_time"),
@@ -565,13 +610,15 @@ export function MedsView(ctx: Ctx) {
                       {d ? <span className="ok">Taken {time(d.taken_at)}</span> : <span className="due">Not taken today</span>}
                     </div>
                     <div className="week" aria-label="Last 7 days">
-                      {days.map((dy) => <span key={dy} title={dy} className={doses.some((x) => x.med_id === m.id && x.day === dy) ? "y" : dy === today() ? "t" : "n"}>{parseDay(dy).toLocaleDateString("en-IE", { weekday: "narrow" })}</span>)}
+                      {days.map((dy) => <span key={dy} title={dy} className={doses.some((x) => x.med_id === m.id && x.day === dy) ? "y" : dy === today() ? "t" : m.created_at && dy < ymd(new Date(m.created_at)) ? "z" : "n"}>{parseDay(dy).toLocaleDateString("en-IE", { weekday: "narrow" })}</span>)}
                     </div>
                     {isMe && (
                       <div className="row wrap">
                         {d ? <button onClick={() => undo(d)}>Undo</button> : <button className="pri" onClick={() => takeNow(m)}>Mark as taken</button>}
                         <button onClick={() => run(supabase.from("dieter_meds").update({ active: !m.active }).eq("id", m.id))}>{m.active ? "Pause reminders" : "Resume"}</button>
-                        <button className="x-txt" onClick={() => run(supabase.from("dieter_meds").delete().eq("id", m.id))}>Delete</button>
+                        {confirmDel === m.id
+                          ? <button className="x-txt" onClick={() => { setConfirmDel(""); run(supabase.from("dieter_meds").delete().eq("id", m.id)); }}>Tap again to delete</button>
+                          : <button className="x-txt" onClick={() => setConfirmDel(m.id)}>Delete</button>}
                       </div>
                     )}
                   </li>
@@ -639,7 +686,9 @@ export function FeedView(ctx: Ctx) {
             const d = ymd(new Date(r.created_at));
             const head = d !== lastDay ? (lastDay = d, <li className="fd" key={"d" + r.id}>{fmtDay(d)}</li>) : null;
             const forWho = r.subject_id && r.subject_id !== r.actor_id ? ` for ${name(r.subject_id)}` : "";
-            const txt = r.action === "joined" ? "joined Dieter" : `${VERB[r.action] ?? r.action} ${r.details}${forWho}`;
+            const sameDay = " on " + new Date(r.created_at).toLocaleDateString("en-GB", { weekday: "short", day: "2-digit", month: "short" }).replace(",", "");
+            const details = r.details.endsWith(sameDay) ? r.details.slice(0, -sameDay.length) : r.details;
+            const txt = r.action === "joined" ? "joined Dieter" : `${VERB[r.action] ?? r.action} ${details}${forWho}`;
             return [head, (
               <li key={r.id} className={"fi " + r.action}>
                 <span className="who">{name(r.actor_id)}</span> {txt}
@@ -727,14 +776,15 @@ export function SettingsView(ctx: Ctx) {
       <section className="card stack">
         <h2>Daily weigh-in window</h2>
         <p className="mut small">Weights can only be saved for today, inside this window. Changes show in the activity feed.</p>
-        <form className="winrow" onSubmit={saveWindow}>
-          <label>From<input type="time" value={win.s} onChange={(e) => setWin({ ...win, s: e.target.value })} /></label>
-          <label>To<input type="time" value={win.e} onChange={(e) => setWin({ ...win, e: e.target.value })} /></label>
-          <button className="pri">Save</button>
+        <form onSubmit={saveWindow}>
+          <div className="grid2">
+            <label>From<input type="time" value={win.s} onChange={(e) => setWin({ ...win, s: e.target.value })} /></label>
+            <label>To<input type="time" value={win.e} onChange={(e) => setWin({ ...win, e: e.target.value })} /></label>
+          </div>
+          <button className="pri">Save window</button>
         </form>
       </section>
-      <h2 className="pad">Your targets</h2>
-      <TargetsForm me={me} onSaved={reloadMembers} />
+      <TargetsForm me={me} onSaved={reloadMembers} title="Your targets" />
       <section className="card stack">
         <h2>Household</h2>
         <p className="mut small">Invite code for your partner:</p>
@@ -759,7 +809,7 @@ function AppearanceCard() {
         <div className="lbl">Mode</div>
         <div className="seg">
           {(["system", "light", "dark"] as const).map((m) => (
-            <button key={m} aria-pressed={a.mode === m} onClick={() => set({ mode: m })}>{m === "system" ? "Match phone" : m[0].toUpperCase() + m.slice(1)}</button>
+            <button key={m} aria-pressed={a.mode === m} onClick={() => set({ mode: m })}>{m === "system" ? "Auto" : m[0].toUpperCase() + m.slice(1)}</button>
           ))}
         </div>
       </div>

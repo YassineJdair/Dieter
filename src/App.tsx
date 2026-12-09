@@ -101,7 +101,10 @@ function Home({ uid }: { uid: string }) {
     <div className="app">
       <header className="top">
         <div className="brand sm"><img src="/icon-192.png" alt="" width={30} height={30} /><strong>Dieter</strong></div>
-        <button className={"ghost" + (tab === "settings" ? " on" : "")} onClick={() => go("settings")} aria-label="Settings">⚙︎ {me.display_name}</button>
+        <button className={"ghost me" + (tab === "settings" ? " on" : "")} onClick={() => go("settings")} aria-label="Settings">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" /></svg>
+          {me.display_name}
+        </button>
       </header>
       <main>
         {tab === "today" && <TodayView {...ctx} />}
@@ -176,7 +179,7 @@ function TargetsFirst({ me, onDone }: { me: Profile; onDone: () => void }) {
   );
 }
 
-export function TargetsForm({ me, onSaved }: { me: Profile; onSaved: () => void }) {
+export function TargetsForm({ me, onSaved, title }: { me: Profile; onSaved: () => void; title?: string }) {
   const [f, setF] = useState({
     kcal_target: me.kcal_target ?? "", protein_target: me.protein_target ?? "",
     start_weight: me.start_weight ?? "", goal_weight: me.goal_weight ?? "", display_name: me.display_name,
@@ -197,6 +200,7 @@ export function TargetsForm({ me, onSaved }: { me: Profile; onSaved: () => void 
   }
   return (
     <form className="card stack" onSubmit={save}>
+      {title && <h2>{title}</h2>}
       <div className="row wrap">
         <button type="button" className="chip" onClick={() => preset(2200, 160)}>Yassine's plan: 2,200 kcal · 160 g</button>
         <button type="button" className="chip" onClick={() => preset(1600, 110)}>Hiba's plan: 1,600 kcal · 110 g</button>
