@@ -78,9 +78,9 @@ Deno.serve(async (req) => {
         model: "claude-sonnet-5-5",
         max_tokens: 1024,
         system:
-          "You are a nutrition logging assistant for a halal weight-loss food diary. Be accurate and conservative; never invent foods that weren't described or visible. If the input isn't food, return an empty items list and say so in note.",
+          "You are a nutrition logging assistant for a halal weight-loss food diary. Always respond by calling the log_food tool exactly once, with no other text. Be accurate and conservative; never invent foods that weren't described or visible. If the input isn't food, call log_food with an empty items list and say so in note.",
         tools: [TOOL],
-        tool_choice: { type: "tool", name: "log_food" },
+        tool_choice: { type: "auto" },
         messages: [{ role: "user", content }],
       }),
     });
@@ -95,13 +95,21 @@ Deno.serve(async (req) => {
       }, 502);
     }
     const tool = (out.content ?? []).find((c: { type: string }) => c.type === "tool_use");
-    const res = tool?.input ?? { items: [] };
+    let res = tool?.input;
+    if (!res) {
+      // fallback: model answered in text; pull the first JSON object out of it
+      const txt = (out.content ?? []).filter((c: { type: string }) => c.type === "text").map((c: { text: string }) => c.text).join("\n");
+      const m = txt.match(/\{[\s\S]*\}/);
+      try { res = m ? JSON.parse(m[0]) : null; } catch { res = null; }
+      if (!res) res = { items: [], note: "Claude couldn't read that. Try describing it differently." };
+    }
     res.items = (res.items ?? []).slice(0, 12).map((i: Record<string, unknown>) => ({
       name: String(i.name ?? "").slice(0, 120),
       kcal: Math.max(0, Math.min(5000, Math.round(Number(i.kcal) || 0))),
       protein: Math.max(0, Math.min(400, Math.round(Number(i.protein) || 0))),
       meal: ["breakfast", "lunch", "dinner", "snacks"].includes(String(i.meal)) ? i.meal : "snacks",
-      halal_note: String(i.halal_note ?? "").slice(0, 160),
+      // keep only real warnings, not "eggs are halal"
+      halal_note: /\b(is|are) (halal|fine)\b|^none$|^n\/a$/i.test(String(i.halal_note ?? "").trim()) ? "" : String(i.halal_note ?? "").slice(0, 160),
     }));
     return json(res);
   } catch (e) {
