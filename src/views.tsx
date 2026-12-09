@@ -96,6 +96,7 @@ export function TodayView(ctx: Ctx) {
         <Meter label="Calories" val={kcal} target={kT} unit="kcal" over={kcal > kT} left={kcal > kT ? `${kcal - kT} kcal over` : `${kT - kcal} kcal left`} />
         <Meter label="Protein" val={prot} target={pT} unit="g" left={prot >= pT ? "Protein target hit" : `${pT - prot} g to go`} />
       </section>
+      <AskClaude onAdd={add} who={mine ? null : person.display_name} />
       <AddFood onAdd={add} who={mine ? null : person.display_name} />
       {err && <p className="note err">{err}</p>}
       <section className="meals">
@@ -143,6 +144,101 @@ function Meter({ label, val, target, unit, left, over }: { label: string; val: n
       <div className="bar"><i className={over ? "over" : ""} style={{ width: Math.min(100, (val / target) * 100) + "%" }} /></div>
       <div className="mut small">{left}</div>
     </div>
+  );
+}
+
+type AiItem = { name: string; kcal: number; protein: number; meal: Meal; halal_note?: string; keep: boolean };
+
+async function shrink(file: File): Promise<{ data: string; type: string }> {
+  const img = await createImageBitmap(file);
+  const scale = Math.min(1, 1024 / Math.max(img.width, img.height));
+  const c = document.createElement("canvas");
+  c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+  c.getContext("2d")!.drawImage(img, 0, 0, c.width, c.height);
+  const url = c.toDataURL("image/jpeg", 0.8);
+  return { data: url.split(",")[1], type: "image/jpeg" };
+}
+
+function AskClaude({ onAdd, who }: { onAdd: (m: Meal, n: string, k: number, p: number) => Promise<void>; who: string | null }) {
+  const [text, setText] = useState("");
+  const [photo, setPhoto] = useState<{ data: string; type: string; url: string } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [items, setItems] = useState<AiItem[] | null>(null);
+  const [note, setNote] = useState("");
+  const [err, setErr] = useState("");
+  const fileRef = useRef<HTMLInputElement>(null);
+
+  async function pickPhoto(f: File | undefined) {
+    if (!f) return;
+    try { const s = await shrink(f); setPhoto({ ...s, url: "data:image/jpeg;base64," + s.data }); setErr(""); }
+    catch { setErr("Couldn't read that photo"); }
+  }
+  async function ask() {
+    setBusy(true); setErr(""); setItems(null); setNote("");
+    const { data, error } = await supabase.functions.invoke("dieter-ai", {
+      body: { text, image: photo?.data ?? null, mediaType: photo?.type, hour: new Date().getHours() },
+    });
+    setBusy(false);
+    if (error) {
+      let m = "Claude couldn't do that right now";
+      try { const b = await (error as { context?: Response }).context?.json(); if (b?.error) m = b.error; } catch { /* keep default */ }
+      return setErr(m);
+    }
+    const list = (data?.items ?? []) as AiItem[];
+    setItems(list.map((i) => ({ ...i, keep: true })));
+    setNote(data?.note ?? "");
+    if (!list.length) setErr(data?.note || "No food found. Try describing it.");
+  }
+  async function save() {
+    for (const i of items ?? []) if (i.keep && i.name.trim()) await onAdd(i.meal, i.name.trim(), i.kcal, i.protein);
+    setItems(null); setText(""); setPhoto(null); setNote("");
+  }
+  const upd = (ix: number, patch: Partial<AiItem>) => setItems((l) => l!.map((x, j) => (j === ix ? { ...x, ...patch } : x)));
+  const total = (items ?? []).filter((i) => i.keep);
+
+  return (
+    <section className="card ai">
+      <h2>Ask Claude{who ? ` for ${who}` : ""}</h2>
+      <p className="mut small">Say what you ate or snap your plate. Claude works out the calories and protein; you check them before saving.</p>
+      <textarea value={text} onChange={(e) => setText(e.target.value)} maxLength={600} rows={2}
+        placeholder="e.g. 2 scrambled eggs, a slice of toast and a coffee with milk" aria-label="What did you eat?" />
+      {photo && (
+        <div className="ph"><img src={photo.url} alt="Your meal" /><button className="x" onClick={() => setPhoto(null)} aria-label="Remove photo">×</button></div>
+      )}
+      <input ref={fileRef} type="file" accept="image/*" capture="environment" hidden onChange={(e) => { pickPhoto(e.target.files?.[0]); e.target.value = ""; }} />
+      <div className="row wrap">
+        <button type="button" onClick={() => fileRef.current?.click()}>{photo ? "Retake photo" : "Take or choose photo"}</button>
+        <button type="button" className="pri" disabled={busy || (!text.trim() && !photo)} onClick={ask}>{busy ? "Claude is thinking…" : "Work it out"}</button>
+      </div>
+      {err && <p className="note err">{err}</p>}
+      {items && items.length > 0 && (
+        <div className="airesult">
+          <ul>
+            {items.map((i, ix) => (
+              <li key={ix} className={i.keep ? "" : "off"}>
+                <input type="checkbox" checked={i.keep} onChange={() => upd(ix, { keep: !i.keep })} aria-label={`Keep ${i.name}`} />
+                <div className="aif">
+                  <input value={i.name} onChange={(e) => upd(ix, { name: e.target.value })} aria-label="Item" />
+                  <div className="aigrid">
+                    <label>kcal<input type="number" inputMode="numeric" value={i.kcal} onChange={(e) => upd(ix, { kcal: Number(e.target.value) || 0 })} /></label>
+                    <label>Protein g<input type="number" inputMode="numeric" value={i.protein} onChange={(e) => upd(ix, { protein: Number(e.target.value) || 0 })} /></label>
+                    <label>Meal<select value={i.meal} onChange={(e) => upd(ix, { meal: e.target.value as Meal })}>{MEALS.map(([m, l]) => <option key={m} value={m}>{l}</option>)}</select></label>
+                  </div>
+                  {i.halal_note && <p className="note err">Halal check: {i.halal_note}</p>}
+                </div>
+              </li>
+            ))}
+          </ul>
+          {note && <p className="mut small">{note}</p>}
+          <div className="row wrap">
+            <button className="pri" disabled={!total.length} onClick={save}>
+              Save {total.length} item{total.length === 1 ? "" : "s"} · {total.reduce((a, i) => a + i.kcal, 0)} kcal · {total.reduce((a, i) => a + i.protein, 0)} g
+            </button>
+            <button onClick={() => setItems(null)}>Discard</button>
+          </div>
+        </div>
+      )}
+    </section>
   );
 }
 
