@@ -17,7 +17,8 @@ self.addEventListener("push", (e) => {
       renotify: !!d.renotify,
       requireInteraction: !!d.requireInteraction,
       actions: d.actions || [],
-      vibrate: d.requireInteraction ? [300, 120, 300, 120, 600, 200, 300, 120, 300] : [150, 80, 150],
+      vibrate: d.urgent ? [500, 150, 500, 150, 500, 150, 800, 300, 500, 150, 500] : d.requireInteraction ? [300, 120, 300, 120, 600] : [150, 80, 150],
+      silent: false,
       data: { url: d.url || "/", take: d.take || null },
     }),
   );
@@ -28,7 +29,8 @@ self.addEventListener("notificationclick", (e) => {
   n.close();
   if (e.action === "taken" && n.data && n.data.take) {
     e.waitUntil(
-      fetch(FN, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ type: "take", ...n.data.take }) })
+      fetch(FN, { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify(Array.isArray(n.data.take) ? { type: "take", doses: n.data.take } : { type: "take", ...n.data.take }) })
         .then((r) => self.registration.showNotification(r.ok ? "Marked as taken" : "Couldn't mark it", {
           body: r.ok ? "Logged. Your partner can see it too." : "Open Dieter and tick it on the Meds tab.",
           icon: "/icon-192.png", badge: "/badge.png", tag: "take-result",

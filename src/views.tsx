@@ -644,7 +644,8 @@ export function MedsView(ctx: Ctx) {
         <h3>How reminders work</h3>
         <ul className="bul">
           <li>You get an alert at the set time that stays on screen with a "Mark as taken" button (on Android and desktop; on iPhone, tap it to open this page).</li>
-          <li>If it isn't marked, it repeats at +15, +30, +60 and +120 minutes. At +60 minutes your partner is told too.</li>
+          <li>If it isn't marked, it keeps reminding you: every 5 minutes for the first 30 minutes, then every 10 minutes for up to 3 hours. Doses due at the same time come as one reminder.</li>
+          <li>Your partner is told if it still isn't marked after 30 minutes, and again after 90.</li>
           <li>A web app can't ring like an alarm clock or bypass silent mode. For the most important doses, also set an alarm on your phone.</li>
         </ul>
       </section>

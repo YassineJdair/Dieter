@@ -2,8 +2,8 @@
 //  - {type:"activity", id}  -> tell the other household members what someone did
 //  - {type:"remind", slot}  -> nudge members who haven't logged (lunch / evening)
 //  - {type:"morning"}       -> morning check-in
-//  - {type:"meds"}          -> every 5 min: medication reminders (repeat until taken) + weigh-in window alerts
-//  - {type:"take", med, day, token} -> "Mark as taken" from a notification
+//  - {type:"meds"}          -> every 5 min: medication reminders (nag until taken) + weigh-in window alerts
+//  - {type:"take", doses:[{med, day, token}]} -> "Mark as taken" from a notification
 // Called by the database (trigger + pg_cron) with the shared x-dieter-secret header.
 import { createClient } from "npm:@supabase/supabase-js@2.49.1";
 import webpush from "npm:web-push@3.6.7";
@@ -120,6 +120,10 @@ async function morning() {
   return sent;
 }
 
+// Medication reminders, run every 5 minutes. Overdue doses nag every 5 min for the first
+// 30 min, then every 10 min up to 3 hours, until marked taken. Doses due at the same
+// time for the same person are bundled into one notification. The partner is told at
+// +30 and +90 minutes.
 async function meds() {
   const { day, minutes } = dublinNow();
   const { data: list } = await db.from("dieter_meds").select("id,user_id,household_id,name,dose,at_time").eq("active", true);
@@ -127,28 +131,39 @@ async function meds() {
   const { data: taken } = await db.from("dieter_med_doses").select("med_id").eq("day", day);
   const done = new Set((taken ?? []).map((t) => t.med_id));
   const s = await loadSecrets();
-  let sent = 0;
+  const groups = new Map<string, { user: string; hh: string; at: string; late: number; meds: typeof list }>();
   for (const m of list) {
     if (done.has(m.id)) continue;
     const [h, mi] = String(m.at_time).split(":").map(Number);
     const late = minutes - (h * 60 + mi);
-    const bucket = [0, 15, 30, 60, 120].find((b) => late >= b && late < b + 5);
-    if (bucket === undefined) continue;
-    const token = await hmac(s.function_secret, `${m.id}:${day}`);
-    const label = `${m.name}${m.dose ? " " + m.dose : ""}`;
-    sent += await sendTo([m.user_id], {
-      title: bucket === 0 ? "Time for your medication" : `Reminder: ${label} not taken yet`,
-      body: bucket === 0 ? `Take ${label} now, then tap "Mark as taken".` : `It was due ${late} minutes ago. Tap "Mark as taken" once done.`,
-      url: "/#meds", tag: `med-${m.id}`, requireInteraction: true, renotify: true,
-      actions: [{ action: "taken", title: "Mark as taken" }],
-      take: { med: m.id, day, token },
+    if (late < 0 || late >= 180) continue;
+    const key = `${m.user_id}|${String(m.at_time).slice(0, 5)}`;
+    const g = groups.get(key) ?? { user: m.user_id, hh: m.household_id, at: String(m.at_time).slice(0, 5), late, meds: [] };
+    g.meds.push(m);
+    groups.set(key, g);
+  }
+  let sent = 0;
+  for (const g of groups.values()) {
+    const due = g.late < 30 || g.late % 10 < 5; // every run for 30 min, then every other run
+    if (!due) continue;
+    const label = g.meds.map((m) => `${m.name}${m.dose && m.dose !== "1" ? " " + m.dose : ""}`).join(" + ");
+    const take = await Promise.all(g.meds.map(async (m) => ({ med: m.id, day, token: await hmac(s.function_secret, `${m.id}:${day}`) })));
+    sent += await sendTo([g.user], {
+      title: g.late < 5 ? "Time for your medication" : `Still not taken: ${label}`,
+      body: g.late < 5
+        ? `Take ${label} now, then tap "Mark as taken".`
+        : `Due at ${g.at} (${g.late} min ago). This keeps reminding you until it's marked taken.`,
+      url: "/#meds", tag: `med-${g.user}-${g.at}`, requireInteraction: true, renotify: true, urgent: true,
+      actions: [{ action: "taken", title: g.meds.length > 1 ? "Mark all as taken" : "Mark as taken" }],
+      take,
     });
-    if (bucket >= 60) {
-      const { data: others } = await db.from("dieter_profiles").select("user_id,display_name").eq("household_id", m.household_id);
-      const owner = others?.find((o) => o.user_id === m.user_id)?.display_name ?? "Your partner";
-      sent += await sendTo((others ?? []).map((o) => o.user_id).filter((u) => u !== m.user_id), {
-        title: "Medication check", body: `${owner} hasn't marked ${label} as taken yet (due ${String(m.at_time).slice(0, 5)}).`,
-        url: "/#meds", tag: `medp-${m.id}`,
+    if ((g.late >= 30 && g.late < 35) || (g.late >= 90 && g.late < 95)) {
+      const { data: others } = await db.from("dieter_profiles").select("user_id,display_name").eq("household_id", g.hh);
+      const owner = others?.find((o) => o.user_id === g.user)?.display_name ?? "Your partner";
+      sent += await sendTo((others ?? []).map((o) => o.user_id).filter((u) => u !== g.user), {
+        title: "Medication check",
+        body: `${owner} hasn't marked ${label} as taken yet (due ${g.at}, ${g.late} min ago). Maybe give them a nudge.`,
+        url: "/#meds", tag: `medp-${g.user}-${g.at}`, renotify: true,
       });
     }
   }
@@ -182,7 +197,7 @@ async function weigh() {
   return sent;
 }
 
-async function take(b: { med: string; day: string; token: string }) {
+async function takeOne(b: { med: string; day: string; token: string }) {
   const s = await loadSecrets();
   if (!b?.med || !b?.day || b.token !== (await hmac(s.function_secret, `${b.med}:${b.day}`))) return false;
   const { data: m } = await db.from("dieter_meds").select("id,user_id,household_id").eq("id", b.med).maybeSingle();
@@ -192,6 +207,13 @@ async function take(b: { med: string; day: string; token: string }) {
     { onConflict: "med_id,day", ignoreDuplicates: true },
   );
   return !error;
+}
+
+// one dose ({med, day, token}) or several ({doses: [...]})
+async function take(b: { med?: string; day?: string; token?: string; doses?: { med: string; day: string; token: string }[] }) {
+  const list = Array.isArray(b?.doses) ? b.doses.slice(0, 10) : [b as { med: string; day: string; token: string }];
+  const res = await Promise.all(list.map(takeOne));
+  return res.length > 0 && res.every(Boolean);
 }
 
 async function remind(slot: string) {
