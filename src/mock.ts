@@ -28,14 +28,14 @@ const db: Record<string, Row[]> = {
     { id: "s4", name: "0% Greek yoghurt or Skyr, 1 kg", category: "Fridge", checked: false, checked_by: null, added_by: H, created_at: "4" },
   ],
   dieter_meds: [
-    { id: "m1", user_id: H, name: "Levothyroxine", dose: "50 mcg", at_time: "07:30:00", active: true },
-    { id: "m2", user_id: Y, name: "Vitamin D", dose: "1000 IU", at_time: "09:00:00", active: true, created_at: now },
+    { id: "m1", user_id: Y, name: "The Pil", dose: "1", at_time: "08:00:00", active: true, created_at: d(-20) + "T08:00:00Z", kind: "pill_pack", pack_active: 21, pack_break: 7, pack_start: d(-11) },
+    { id: "m2", user_id: Y, name: "Iron", dose: "1", at_time: "08:00:00", active: true, created_at: d(-20) + "T08:00:00Z" },
+    { id: "m3", user_id: Y, name: "Magnesium", dose: "1", at_time: "23:30:00", active: true, created_at: d(-20) + "T08:00:00Z" },
   ],
-  dieter_med_doses: [
-    { id: "dd1", med_id: "m1", user_id: H, day: d(0), taken_at: now },
-    { id: "dd2", med_id: "m1", user_id: H, day: d(-1), taken_at: now },
-    { id: "dd3", med_id: "m1", user_id: H, day: d(-3), taken_at: now },
-  ],
+  dieter_med_doses: [-11, -10, -9, -7, -6, -5, -4, -2, -1].flatMap((o) => [
+    { id: "a" + o, med_id: "m1", user_id: Y, day: d(o), taken_at: d(o) + "T08:10:00Z" },
+    { id: "b" + o, med_id: "m2", user_id: Y, day: d(o), taken_at: d(o) + "T09:40:00Z" },
+  ]),
   dieter_push_subs: [],
 };
 
@@ -81,7 +81,7 @@ function builder(table: string) {
 
 export const mockClient = {
   from: (t: string) => builder(t),
-  rpc: async () => ({ data: "60C8E1D7", error: null }),
+  rpc: async (fn: string) => fn === "dieter_push_status" ? ({ data: [{ user_id: Y, devices: 1 }, { user_id: H, devices: 0 }], error: null }) : ({ data: "60C8E1D7", error: null }),
   auth: {
     getSession: async () => ({ data: { session: { user: { id: Y } } } }),
     onAuthStateChange: () => ({ data: { subscription: { unsubscribe() {} } } }),

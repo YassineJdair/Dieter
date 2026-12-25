@@ -22,12 +22,13 @@ async function loadSecrets() {
   return secrets;
 }
 
-type Sub = { id: string; endpoint: string; p256dh: string; auth: string };
+type Sub = { id: string; user_id: string; endpoint: string; p256dh: string; auth: string };
 
 async function sendTo(userIds: string[], payload: Record<string, unknown>) {
   if (!userIds.length) return 0;
-  const { data: subs } = await db.from("dieter_push_subs").select("id,endpoint,p256dh,auth").in("user_id", userIds);
+  const { data: subs } = await db.from("dieter_push_subs").select("id,user_id,endpoint,p256dh,auth").in("user_id", userIds);
   let sent = 0;
+  const lost = new Set<string>();
   await Promise.all(
     (subs ?? []).map(async (s: Sub) => {
       try {
@@ -39,12 +40,37 @@ async function sendTo(userIds: string[], payload: Record<string, unknown>) {
         sent++;
       } catch (e) {
         const code = (e as { statusCode?: number }).statusCode;
-        if (code === 404 || code === 410) await db.from("dieter_push_subs").delete().eq("id", s.id);
+        if (code === 404 || code === 410) { await db.from("dieter_push_subs").delete().eq("id", s.id); lost.add(s.user_id); }
         else console.error("push failed", code, (e as Error).message);
       }
     }),
   );
+  for (const u of lost) await reportLost(u);
   return sent;
+}
+
+// A phone's subscription ended (app removed, notifications switched off, iOS reset). If that person
+// now has no working device, tell the rest of the household so it doesn't go unnoticed.
+async function reportLost(userId: string) {
+  const { count } = await db.from("dieter_push_subs").select("id", { count: "exact", head: true }).eq("user_id", userId);
+  if ((count ?? 0) > 0) return;
+  const { data: me } = await db.from("dieter_profiles").select("display_name,household_id").eq("user_id", userId).maybeSingle();
+  if (!me?.household_id) return;
+  const { data: others } = await db.from("dieter_profiles").select("user_id").eq("household_id", me.household_id).neq("user_id", userId);
+  await sendTo((others ?? []).map((o) => o.user_id), {
+    title: "Notifications stopped",
+    body: `${me.display_name}'s phone stopped getting Dieter notifications, so they won't get medication reminders. Ask them to open Dieter → Settings → Turn on notifications.`,
+    url: "/#meds", tag: `lost-${userId}`, requireInteraction: true,
+  });
+}
+
+/** Pill pack position for a day: 1-based pack day, and whether it's a break (no pill) day. */
+function packDay(m: { kind?: string; pack_active?: number | null; pack_break?: number | null; pack_start?: string | null }, day: string) {
+  if (m.kind !== "pill_pack" || !m.pack_active || !m.pack_start) return null;
+  const cycle = m.pack_active + (m.pack_break ?? 0);
+  const diff = Math.round((Date.parse(day + "T12:00:00Z") - Date.parse(m.pack_start + "T12:00:00Z")) / 864e5);
+  const idx = ((diff % cycle) + cycle) % cycle;
+  return { n: idx + 1, of: cycle, isBreak: idx >= m.pack_active };
 }
 
 const VERB: Record<string, string> = {
@@ -126,7 +152,7 @@ async function morning() {
 // +30 and +90 minutes.
 async function meds() {
   const { day, minutes } = dublinNow();
-  const { data: list } = await db.from("dieter_meds").select("id,user_id,household_id,name,dose,at_time").eq("active", true);
+  const { data: list } = await db.from("dieter_meds").select("id,user_id,household_id,name,dose,at_time,kind,pack_active,pack_break,pack_start").eq("active", true);
   if (!list?.length) return 0;
   const { data: taken } = await db.from("dieter_med_doses").select("med_id").eq("day", day);
   const done = new Set((taken ?? []).map((t) => t.med_id));
@@ -134,6 +160,7 @@ async function meds() {
   const groups = new Map<string, { user: string; hh: string; at: string; late: number; meds: typeof list }>();
   for (const m of list) {
     if (done.has(m.id)) continue;
+    if (packDay(m, day)?.isBreak) continue; // pill-free week: nothing to take
     const [h, mi] = String(m.at_time).split(":").map(Number);
     const late = minutes - (h * 60 + mi);
     if (late < 0 || late >= 180) continue;
@@ -146,9 +173,12 @@ async function meds() {
   for (const g of groups.values()) {
     const due = g.late < 30 || g.late % 10 < 5; // every run for 30 min, then every other run
     if (!due) continue;
-    const label = g.meds.map((m) => `${m.name}${m.dose && m.dose !== "1" ? " " + m.dose : ""}`).join(" + ");
+    const label = g.meds.map((m) => {
+      const pd = packDay(m, day);
+      return `${m.name}${m.dose && m.dose !== "1" ? " " + m.dose : ""}${pd ? ` (day ${pd.n})` : ""}`;
+    }).join(" + ");
     const take = await Promise.all(g.meds.map(async (m) => ({ med: m.id, day, token: await hmac(s.function_secret, `${m.id}:${day}`) })));
-    sent += await sendTo([g.user], {
+    const got = await sendTo([g.user], {
       title: g.late < 5 ? "Time for your medication" : `Still not taken: ${label}`,
       body: g.late < 5
         ? `Take ${label} now, then tap "Mark as taken".`
@@ -157,6 +187,17 @@ async function meds() {
       actions: [{ action: "taken", title: g.meds.length > 1 ? "Mark all as taken" : "Mark as taken" }],
       take,
     });
+    sent += got;
+    if (got === 0 && g.late < 5) {
+      // their phone isn't signed up, so the reminder went nowhere: tell the partner now, not in 30 min
+      const { data: others } = await db.from("dieter_profiles").select("user_id,display_name").eq("household_id", g.hh);
+      const owner = others?.find((o) => o.user_id === g.user)?.display_name ?? "Your partner";
+      sent += await sendTo((others ?? []).map((o) => o.user_id).filter((u) => u !== g.user), {
+        title: "Reminder couldn't be delivered",
+        body: `${owner}'s ${g.at} reminder (${label}) didn't reach them: notifications are off on their phone. Remind them in person, and ask them to turn notifications back on in Dieter → Settings.`,
+        url: "/#meds", tag: `medoff-${g.user}-${g.at}`, requireInteraction: true,
+      });
+    }
     if ((g.late >= 30 && g.late < 35) || (g.late >= 90 && g.late < 95)) {
       const { data: others } = await db.from("dieter_profiles").select("user_id,display_name").eq("household_id", g.hh);
       const owner = others?.find((o) => o.user_id === g.user)?.display_name ?? "Your partner";

@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  supabase, VAPID, errMsg, ymd, parseDay, today,
+  supabase, errMsg, ymd, parseDay, today,
   type Profile, type Entry, type Weight, type Activity, type ShopItem, type Med, type Dose,
 } from "./supabase";
 import { MEALS, PLAN, SNACKS, SHOPPING_SEED, SHOP_CATS, DINNERS, LUNCHES, BREAKFASTS, type Meal, type Idea } from "./data";
 import { TargetsForm } from "./App";
 import { THEMES, loadAppearance, applyAppearance, type Appearance } from "./theme";
+import { pushState, enablePush, disablePush, type PushState } from "./push";
+export { MedsView } from "./meds";
+import { MedsDueBanner, PushBanner } from "./meds";
 
 export type Ctx = {
   uid: string;
@@ -94,6 +97,7 @@ export function TodayView(ctx: Ctx) {
 
   return (
     <>
+      {mine && <MedsDueBanner uid={uid} householdId={person.household_id} />}
       <PersonSwitch {...ctx} />
       <div className="daynav">
         <button onClick={() => setDay(shift(day, -1))} aria-label="Previous day">←</button>
@@ -562,97 +566,6 @@ export function ShopView(ctx: Ctx) {
   );
 }
 
-/* ---------------- Meds ---------------- */
-export function MedsView(ctx: Ctx) {
-  const { uid, me, members } = ctx;
-  const [meds, setMeds] = useState<Med[]>([]);
-  const [doses, setDoses] = useState<Dose[]>([]);
-  const [f, setF] = useState({ name: "", dose: "", at: "07:30" });
-  const [err, setErr] = useState("");
-  const [confirmDel, setConfirmDel] = useState("");
-  const load = useCallback(async () => {
-    const [{ data: m }, { data: d }] = await Promise.all([
-      supabase.from("dieter_meds").select("*").order("at_time"),
-      supabase.from("dieter_med_doses").select("*").gte("day", shift(today(), -6)),
-    ]);
-    setMeds(m ?? []); setDoses(d ?? []);
-  }, []);
-  useLive(["dieter_meds", "dieter_med_doses"], load);
-  const run = async (p: PromiseLike<{ error: unknown }>) => { const { error } = await p; if (error) setErr(errMsg(error)); else { setErr(""); load(); } };
-
-  const add = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!f.name.trim()) return;
-    run(supabase.from("dieter_meds").insert({ household_id: me.household_id, name: f.name.trim(), dose: f.dose.trim(), at_time: f.at }));
-    setF({ name: "", dose: "", at: f.at });
-  };
-  const takeNow = (m: Med) => run(supabase.from("dieter_med_doses").insert({ household_id: me.household_id, med_id: m.id, user_id: uid, day: today(), taken_by: uid }));
-  const undo = (d: Dose) => run(supabase.from("dieter_med_doses").delete().eq("id", d.id));
-  const days = Array.from({ length: 7 }, (_, i) => shift(today(), i - 6));
-
-  return (
-    <>
-      {members.map((p) => {
-        const list = meds.filter((m) => m.user_id === p.user_id);
-        const isMe = p.user_id === uid;
-        if (!isMe && list.length === 0) return null;
-        return (
-          <section className="card" key={p.user_id}>
-            <h2>{isMe ? "Your medication" : `${p.display_name}'s medication`}</h2>
-            {list.length === 0 && <p className="mut small">No medication added yet.</p>}
-            <ul className="meds">
-              {list.map((m) => {
-                const d = doses.find((x) => x.med_id === m.id && x.day === today());
-                return (
-                  <li key={m.id} className={m.active ? "" : "paused"}>
-                    <div className="mt">
-                      <div><b>{m.name}</b> {m.dose && <span className="mut">{m.dose}</span>}<div className="mut small">Daily at {m.at_time.slice(0, 5)}{m.active ? "" : " · paused"}</div></div>
-                      {d ? <span className="ok">Taken {time(d.taken_at)}</span> : <span className="due">Not taken today</span>}
-                    </div>
-                    <div className="week" aria-label="Last 7 days">
-                      {days.map((dy) => <span key={dy} title={dy} className={doses.some((x) => x.med_id === m.id && x.day === dy) ? "y" : dy === today() ? "t" : m.created_at && dy < ymd(new Date(m.created_at)) ? "z" : "n"}>{parseDay(dy).toLocaleDateString("en-IE", { weekday: "narrow" })}</span>)}
-                    </div>
-                    {isMe && (
-                      <div className="row wrap">
-                        {d ? <button onClick={() => undo(d)}>Undo</button> : <button className="pri" onClick={() => takeNow(m)}>Mark as taken</button>}
-                        <button onClick={() => run(supabase.from("dieter_meds").update({ active: !m.active }).eq("id", m.id))}>{m.active ? "Pause reminders" : "Resume"}</button>
-                        {confirmDel === m.id
-                          ? <button className="x-txt" onClick={() => { setConfirmDel(""); run(supabase.from("dieter_meds").delete().eq("id", m.id)); }}>Tap again to delete</button>
-                          : <button className="x-txt" onClick={() => setConfirmDel(m.id)}>Delete</button>}
-                      </div>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
-            {isMe && (
-              <form className="stack addmed" onSubmit={add}>
-                <h3>Add a medication reminder</h3>
-                <div className="grid3">
-                  <label>Name<input value={f.name} maxLength={60} onChange={(e) => setF({ ...f, name: e.target.value })} placeholder="e.g. Levothyroxine" /></label>
-                  <label>Dose<input value={f.dose} maxLength={40} onChange={(e) => setF({ ...f, dose: e.target.value })} placeholder="e.g. 50 mcg" /></label>
-                  <label>Time<input type="time" value={f.at} onChange={(e) => setF({ ...f, at: e.target.value })} required /></label>
-                </div>
-                <button className="pri" disabled={!f.name.trim()}>Add reminder</button>
-              </form>
-            )}
-          </section>
-        );
-      })}
-      {err && <p className="note err">{err}</p>}
-      <section className="card">
-        <h3>How reminders work</h3>
-        <ul className="bul">
-          <li>You get an alert at the set time that stays on screen with a "Mark as taken" button (on Android and desktop; on iPhone, tap it to open this page).</li>
-          <li>If it isn't marked, it keeps reminding you: every 5 minutes for the first 30 minutes, then every 10 minutes for up to 3 hours. Doses due at the same time come as one reminder.</li>
-          <li>Your partner is told if it still isn't marked after 30 minutes, and again after 90.</li>
-          <li>A web app can't ring like an alarm clock or bypass silent mode. For the most important doses, also set an alarm on your phone.</li>
-        </ul>
-      </section>
-    </>
-  );
-}
-
 /* ---------------- Feed ---------------- */
 const VERB: Record<string, string> = {
   added_food: "logged", edited_food: "edited", removed_food: "removed",
@@ -704,57 +617,24 @@ export function FeedView(ctx: Ctx) {
 }
 
 /* ---------------- Settings ---------------- */
-function b64ToU8(b64: string) {
-  const pad = "=".repeat((4 - (b64.length % 4)) % 4);
-  const s = atob((b64 + pad).replace(/-/g, "+").replace(/_/g, "/"));
-  return Uint8Array.from([...s].map((c) => c.charCodeAt(0)));
-}
-export async function registerSW() {
-  if (!("serviceWorker" in navigator)) return null;
-  return navigator.serviceWorker.register("/sw.js");
-}
+export { registerSW } from "./push";
 export function SettingsView(ctx: Ctx) {
   const { me, reloadMembers } = ctx;
   const [code, setCode] = useState("");
-  const [push, setPush] = useState<"on" | "off" | "denied" | "unsupported" | "ios">("off");
+  const [push, setPush] = useState<PushState>("off");
   const [msg, setMsg] = useState("");
   const [win, setWin] = useState({ s: String(me.weigh_start ?? "06:00").slice(0, 5), e: String(me.weigh_end ?? "10:00").slice(0, 5) });
 
   useEffect(() => {
     supabase.from("dieter_households").select("invite_code").maybeSingle().then(({ data }) => setCode(data?.invite_code ?? ""));
-    (async () => {
-      const ios = /iphone|ipad|ipod/i.test(navigator.userAgent);
-      const standalone = matchMedia("(display-mode: standalone)").matches || (navigator as unknown as { standalone?: boolean }).standalone;
-      if (!("Notification" in window) || !("PushManager" in window)) return setPush(ios && !standalone ? "ios" : "unsupported");
-      if (Notification.permission === "denied") return setPush("denied");
-      const reg = await navigator.serviceWorker.getRegistration();
-      const sub = await reg?.pushManager.getSubscription();
-      setPush(sub ? "on" : "off");
-    })();
+    pushState().then(setPush);
   }, []);
 
-  async function enablePush() {
+  async function turnOn() {
     setMsg("");
-    try {
-      const perm = await Notification.requestPermission();
-      if (perm !== "granted") return setPush(perm === "denied" ? "denied" : "off");
-      const reg = (await registerSW())!;
-      await navigator.serviceWorker.ready;
-      const sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(VAPID) });
-      const j = sub.toJSON() as { endpoint: string; keys: { p256dh: string; auth: string } };
-      await supabase.from("dieter_push_subs").delete().eq("endpoint", j.endpoint);
-      const { error } = await supabase.from("dieter_push_subs").insert({ endpoint: j.endpoint, p256dh: j.keys.p256dh, auth: j.keys.auth });
-      if (error) throw error;
-      setPush("on");
-      reg.showNotification("Notifications are on", { body: "You'll get check-ins, weigh-in, meal and medication reminders.", icon: "/icon-192.png" });
-    } catch (e) { setMsg(errMsg(e)); }
+    try { setPush(await enablePush()); } catch (e) { setMsg(errMsg(e)); }
   }
-  async function disablePush() {
-    const reg = await navigator.serviceWorker.getRegistration();
-    const sub = await reg?.pushManager.getSubscription();
-    if (sub) { await supabase.from("dieter_push_subs").delete().eq("endpoint", sub.endpoint); await sub.unsubscribe(); }
-    setPush("off");
-  }
+  async function turnOff() { await disablePush(); setPush("off"); }
   async function saveWindow(e: React.FormEvent) {
     e.preventDefault();
     if (win.s >= win.e) return setMsg("The window must start before it ends");
@@ -768,8 +648,8 @@ export function SettingsView(ctx: Ctx) {
       <AppearanceCard />
       <section className="card stack">
         <h2>Notifications</h2>
-        {push === "on" && <><p className="ok">On for this device.</p><button onClick={disablePush}>Turn off on this device</button></>}
-        {push === "off" && <><p className="mut small">Morning check-in (08:00), weigh-in window alerts, meal reminders (13:00, 20:00), medication reminders, and alerts when your partner logs something.</p><button className="pri" onClick={enablePush}>Turn on notifications</button></>}
+        {push === "on" && <><p className="ok">On for this device.</p><button onClick={turnOff}>Turn off on this device</button></>}
+        {push === "off" && <><p className="mut small">Morning check-in (08:00), weigh-in window alerts, meal reminders (13:00, 20:00), medication reminders, and alerts when your partner logs something.</p><button className="pri" onClick={turnOn}>Turn on notifications</button></>}
         {push === "denied" && <p className="note err">Notifications are blocked for this site. Allow them in your browser or phone settings, then come back.</p>}
         {push === "ios" && <p className="note">On iPhone: tap Share, then <b>Add to Home Screen</b>, open Dieter from your home screen and come back here to turn notifications on.</p>}
         {push === "unsupported" && <p className="note">This browser doesn't support push notifications. Try Chrome, or add Dieter to your home screen.</p>}

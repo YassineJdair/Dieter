@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import type { Session } from "@supabase/supabase-js";
 import { supabase, errMsg, type Profile } from "./supabase";
 import { TodayView, ProgressView, ShopView, MedsView, FeedView, SettingsView } from "./views";
+import { syncPush } from "./push";
 
 const TABS = [
   ["today", "Today"],
@@ -79,6 +80,13 @@ function Home({ uid }: { uid: string }) {
   }, [uid]);
 
   useEffect(() => { loadMembers(); }, [loadMembers]);
+  // keep this phone signed up for reminders: re-subscribe silently on every open if permission is granted
+  useEffect(() => {
+    syncPush();
+    const v = () => document.visibilityState === "visible" && syncPush();
+    document.addEventListener("visibilitychange", v);
+    return () => document.removeEventListener("visibilitychange", v);
+  }, []);
   useEffect(() => {
     const ch = supabase.channel("profiles").on("postgres_changes", { event: "*", schema: "public", table: "dieter_profiles" }, loadMembers).subscribe();
     return () => { supabase.removeChannel(ch); };
